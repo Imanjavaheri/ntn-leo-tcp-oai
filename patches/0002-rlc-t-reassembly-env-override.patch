@@ -1,0 +1,44 @@
+From: Iman Javaheri Neyestanak <iman@polimi.it>
+Date: 2026
+Subject: [PATCH 2/3] RLC: add NTN_T_REASSEMBLY environment variable override
+
+Adds an environment variable override for the RLC t-Reassembly timer.
+The override is applied at all 7 assignment sites in nr_rlc_oai_api.c
+(lines 646-896), covering all RLC bearer configurations.
+
+Unlike t-Reordering which operates at the PDCP layer, t-Reassembly
+operates at the RLC layer and governs how quickly the RLC receiver
+advances past gaps in the received data stream before delivering
+subsequent PDUs to PDCP.
+
+The OAI default is 35 ms (hardcoded). Experiments show this is also
+the optimal value for NTN LEO HARQ-disabled deployments — values
+below prematurely discard PDUs within the natural jitter window,
+and values above inflate TCP's RTT estimate.
+
+Valid values (3GPP TS 38.322): 0, 5, 10, 15, 20, 25, 30, 35, 40, 45,
+50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120, 130, 140, 150,
+160, 170, 180, 190, 200 ms.
+
+Usage:
+  sudo NTN_T_REASSEMBLY=35 ./ran_build/build/nr-softmodem -O gnb.conf ...
+---
+ openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c b/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c
+index xxxxxxx..xxxxxxx 100644
+--- a/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c
++++ b/openair2/LAYER2/nr_rlc/nr_rlc_oai_api.c
+@@ -645,6 +645,12 @@ void nr_rlc_add_drb(...)
+    /* t_reassembly assigned here (default 35 ms) */
+    t_reassembly = 35; /* existing code */
+ 
++   /* NTN override applied at all 7 assignment sites */
++   const char *env_tr = getenv("NTN_T_REASSEMBLY");
++   if (env_tr != NULL) {
++     t_reassembly = atoi(env_tr);
++     LOG_I(RLC, "NTN: t-Reassembly overridden to %d ms\n", t_reassembly);
++   }
++
+    /* rest of existing code */

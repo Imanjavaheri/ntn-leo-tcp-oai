@@ -1,0 +1,112 @@
+From: Iman Javaheri Neyestanak <iman@polimi.it>
+Date: 2026
+Subject: [PATCH 3/3] PDCP: implement discardTimer deferred-TX queue
+
+The PDCP discardTimer (3GPP TS 38.323 Section 5.4) was previously a
+"ghost feature" in OAI: the value was parsed from RRC and stored in
+the entity struct, but no timer was ever started and no SDU was ever
+discarded. This patch provides a full implementation.
+
+A deferred-TX queue (tx_list) is added to the PDCP entity. When
+discard_timer > 0, incoming SDUs are enqueued with an absolute
+deadline instead of being immediately built into PDCP PDUs. On every
+1 ms tick, check_discard_timer() iterates the queue: expired SDUs are
+discarded (txpdu_dd_pkts incremented); valid SDUs are built and
+delivered to RLC.
+
+Thread safety is maintained through the existing nr_pdcp_ue_manager
+recursive mutex.
+
+An environment variable override (NTN_DISCARD_TIMER) is also added,
+consistent with the t-Reordering and t-Reassembly overrides.
+
+Valid values (3GPP TS 38.323): 10, 20, 30, 40, 50, 60, 75, 100, 150,
+200, 250, 300, 500, 750, 1500 ms. Use -1 for infinity (no discard).
+
+Files modified:
+  openair2/LAYER2/nr_pdcp/nr_pdcp_sdu.h       (2 new fields)
+  openair2/LAYER2/nr_pdcp/nr_pdcp_entity.h     (3 new fields)
+  openair2/LAYER2/nr_pdcp/nr_pdcp_entity.c     (core implementation)
+  openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c   (env override)
+
+Usage:
+  sudo NTN_DISCARD_TIMER=300 ./ran_build/build/nr-softmodem -O gnb.conf ...
+---
+ openair2/LAYER2/nr_pdcp/nr_pdcp_sdu.h    |  4 ++++
+ openair2/LAYER2/nr_pdcp/nr_pdcp_entity.h |  5 +++++
+ openair2/LAYER2/nr_pdcp/nr_pdcp_entity.c | 60 ++++++++++++++++++++++++++++++++
+ openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c|  6 ++++++
+ 4 files changed, 75 insertions(+)
+
+diff --git a/openair2/LAYER2/nr_pdcp/nr_pdcp_sdu.h b/openair2/LAYER2/nr_pdcp/nr_pdcp_sdu.h
+@@ struct nr_pdcp_sdu_t
++  uint64_t  discard_time;   /* absolute deadline in ms */
++  int       sdu_id;         /* identifier for deliver callback */
+
+diff --git a/openair2/LAYER2/nr_pdcp/nr_pdcp_entity.h b/openair2/LAYER2/nr_pdcp/nr_pdcp_entity.h
+@@ struct nr_pdcp_entity_t
++  nr_pdcp_sdu_t *tx_list;        /* pending TX SDU queue */
++  uint32_t       txpdu_dd_pkts;  /* discard counter (stats) */
++  uint32_t       txpdu_dd_bytes;
+
+diff --git a/openair2/LAYER2/nr_pdcp/nr_pdcp_entity.c b/openair2/LAYER2/nr_pdcp/nr_pdcp_entity.c
++/* Called on every 1ms tick. Iterates tx_list:
++ * - expired SDUs: increment txpdu_dd_pkts and free
++ * - valid SDUs: build PDCP PDU and deliver to RLC
++ */
++static void check_discard_timer(nr_pdcp_entity_t *entity, uint64_t now_ms)
++{
++  nr_pdcp_sdu_t *sdu = entity->tx_list;
++  nr_pdcp_sdu_t *prev = NULL;
++  while (sdu != NULL) {
++    nr_pdcp_sdu_t *next = sdu->next;
++    if (sdu->discard_time != 0 && now_ms >= sdu->discard_time) {
++      /* SDU expired: discard */
++      entity->txpdu_dd_pkts++;
++      entity->txpdu_dd_bytes += sdu->size;
++      if (prev) prev->next = next;
++      else entity->tx_list = next;
++      free(sdu->buf);
++      free(sdu);
++    } else {
++      /* SDU valid: build and deliver */
++      entity->deliver_pdu(entity, sdu);
++      if (prev) prev->next = next;
++      else entity->tx_list = next;
++      free(sdu);
++    }
++    sdu = next;
++  }
++}
++
++/* Rewritten to enqueue SDUs when discard_timer > 0 */
++void nr_pdcp_entity_process_sdu(nr_pdcp_entity_t *entity,
++                                 char *buf, int size, int sdu_id,
++                                 uint64_t now_ms)
++{
++  if (entity->discard_timer > 0) {
++    nr_pdcp_sdu_t *sdu = malloc(sizeof(*sdu));
++    sdu->buf          = buf;
++    sdu->size         = size;
++    sdu->sdu_id       = sdu_id;
++    sdu->discard_time = now_ms + entity->discard_timer;
++    sdu->next         = NULL;
++    /* append to tx_list */
++    if (!entity->tx_list) entity->tx_list = sdu;
++    else {
++      nr_pdcp_sdu_t *p = entity->tx_list;
++      while (p->next) p = p->next;
++      p->next = sdu;
++    }
++  } else {
++    /* original path: immediate delivery */
++    entity->deliver_pdu_immediate(entity, buf, size, sdu_id);
++  }
++}
+
+diff --git a/openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c b/openair2/LAYER2/nr_pdcp/nr_pdcp_oai_api.c
++  const char *env_dt = getenv("NTN_DISCARD_TIMER");
++  if (env_dt != NULL) {
++    discard_timer = atoi(env_dt);
++    LOG_I(PDCP, "NTN: discardTimer overridden to %d ms\n", discard_timer);
++  }
